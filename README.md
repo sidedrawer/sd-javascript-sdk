@@ -96,6 +96,53 @@ await sd.files.upload({
 });
 ```
 
+Upload File to a Smart Forms Request
+
+```typescript
+const sd = new SideDrawer({
+    accessToken: '...'
+});
+
+const controller = new AbortController();
+const file = document.querySelector('#file-input').files[0];
+
+const progressSubscriber$ = new rxjs.Subject<number>();
+
+progressSubscriber$.subscribe((progressPercentage: number) => {
+    console.log(`Upload progress: ${progressPercentage}`);
+});
+
+// Smart Form item upload (new endpoints). recordId is optional — when set it
+// is only forwarded on finalize; blocks always use the SFR upload API.
+await sd.files.uploadToSmartFormRequest({
+  smartFormId: "...",
+  smartFormRequestId: "...",
+  smartFormItemId: "...",
+  // recordId: "...", // optional
+  file,
+  fileName: "...",
+  uploadTitle: "...",
+  fileType: "document",
+  fileExtension: "pdf",
+  progressSubscriber$,
+  signal: controller.signal,
+  maxRetries: 2,
+  maxConcurrency: 4,
+});
+
+// Legacy sidedrawer-scoped path (no smartFormId) — recordId required for blocks
+await sd.files.uploadToSmartFormRequest({
+  sidedrawerId: "...",
+  smartFormRequestId: "...",
+  smartFormItemId: "...",
+  recordId: "...",
+  file,
+  fileName: "...",
+  uploadTitle: "...",
+  fileType: "document",
+});
+```
+
 Download File from a Record
 
 Browser:
