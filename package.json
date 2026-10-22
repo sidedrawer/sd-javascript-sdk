@@ -1,8 +1,8 @@
 {
   "name": "@sidedrawer/sdk",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "engines": {
-    "node": ">=18"
+    "node": "^22.23.4 || ^24.22.1 || >=26.12.1"
   },
   "description": "SideDrawer SDK",
   "main": "./dist/index.js",
