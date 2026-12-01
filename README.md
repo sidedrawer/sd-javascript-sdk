@@ -41,6 +41,50 @@ const sd = new SideDrawer({
 }); // you can target a different environment, using { baseUrl: 'https://...' }
 ```
 
+### Environments
+
+The SDK has no environment names: pass the hosts of the environment you target.
+Without any host, everything goes to production (`https://api.sidedrawer.com`).
+
+| Option | Used for | Default |
+|--------|----------|---------|
+| `baseUrl` | Gateway API: records, finalize of uploads, downloads, smart-form uploads | `https://api.sidedrawer.com` |
+| `blocksBaseUrl` | File block uploads of `files.upload()` (blocks-gateway) | `baseUrl` |
+
+```javascript
+// Example: DEV (hosts to be confirmed per environment)
+const sd = new SideDrawer({
+    accessToken: '...',
+    baseUrl: 'https://api-dev.sidedrawerdev.com',
+    blocksBaseUrl: 'https://blocks-gateway-api-dev.sidedrawerdev.com',
+});
+```
+
+### Token refresh
+
+The SDK does not handle authentication. When your access token rotates, push the new one:
+
+```javascript
+sd.context.refresh({ accessToken: newAccessToken });
+```
+
+`refresh()` merges over the current configuration, so the hosts are kept, and the new token is
+used by every later request, including the remaining blocks and the finalize call of an upload
+that is already running. Pass a field explicitly as `undefined` to reset it to its default
+(for example `refresh({ blocksBaseUrl: undefined })`).
+
+> Behavior change: before `blocksBaseUrl` existed, `refresh(config)` merged only with the defaults,
+> so `refresh({ accessToken })` reset `baseUrl` to production.
+
+### Bundlers and service workers
+
+- `import` from a bundler (Vite, WXT, webpack, esbuild) resolves the ESM build `dist/index.esm.js`.
+  It has no `process` references and bundles its own `rxjs`, so it never patches the `rxjs` of your app.
+- Node resolves the CommonJS build `dist/index.js`; `<script>` tags use the UMD build `dist/index.browser.js`.
+- The upload works in an MV3 service worker (no `window`, `document` or `XMLHttpRequest`).
+  Without `XMLHttpRequest`, upload progress is reported per completed block instead of per byte.
+  `npm run test:worker` checks the built bundles in a service-worker-like context.
+
 Then you can use the different modules to communicate with our APIs. Examples:
 
 Search Records
@@ -93,6 +137,53 @@ await sd.files.upload({
   signal: controller.signal,
   maxRetries: 2,
   maxConcurrency: 4,
+});
+```
+
+Upload File to a Smart Forms Request
+
+```typescript
+const sd = new SideDrawer({
+    accessToken: '...'
+});
+
+const controller = new AbortController();
+const file = document.querySelector('#file-input').files[0];
+
+const progressSubscriber$ = new rxjs.Subject<number>();
+
+progressSubscriber$.subscribe((progressPercentage: number) => {
+    console.log(`Upload progress: ${progressPercentage}`);
+});
+
+// Smart Form item upload (new endpoints). recordId is optional — when set it
+// is only forwarded on finalize; blocks always use the SFR upload API.
+await sd.files.uploadToSmartFormRequest({
+  smartFormId: "...",
+  smartFormRequestId: "...",
+  smartFormItemId: "...",
+  // recordId: "...", // optional
+  file,
+  fileName: "...",
+  uploadTitle: "...",
+  fileType: "document",
+  fileExtension: "pdf",
+  progressSubscriber$,
+  signal: controller.signal,
+  maxRetries: 2,
+  maxConcurrency: 4,
+});
+
+// Legacy sidedrawer-scoped path (no smartFormId) — recordId required for blocks
+await sd.files.uploadToSmartFormRequest({
+  sidedrawerId: "...",
+  smartFormRequestId: "...",
+  smartFormItemId: "...",
+  recordId: "...",
+  file,
+  fileName: "...",
+  uploadTitle: "...",
+  fileType: "document",
 });
 ```
 
