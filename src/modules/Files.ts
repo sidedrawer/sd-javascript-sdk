@@ -1,4 +1,5 @@
 import {
+  defer,
   from,
   mergeMap,
   Observable,
@@ -27,7 +28,8 @@ import { generateHash } from "../utils/crypto";
 import { SdkProgressEvent } from "../core/types/HttpRequestConfig";
 
 interface UploadProcessParams {
-  httpService: HttpService;
+  /** Resolved on every block attempt, so a `Context.refresh()` mid-upload is picked up. */
+  getHttpService: () => HttpService;
   file: File | Blob;
   sidedrawerId?: string;
   recordId?: string;
@@ -113,7 +115,7 @@ class UploadProcess {
   private sidedrawerId?: string;
   private recordId?: string;
   private blockUploadUrl?: string;
-  private httpService: HttpService;
+  private getHttpService: () => HttpService;
   private file: File | Blob;
 
   private uploadedBytesByBlockOrder: {
@@ -125,7 +127,7 @@ class UploadProcess {
 
   constructor(
     {
-      httpService,
+      getHttpService,
       file,
       sidedrawerId,
       recordId,
@@ -133,7 +135,7 @@ class UploadProcess {
     }: UploadProcessParams,
     { progressSubscriber$, maxChunkSizeBytes }: FileUploadOptions
   ) {
-    this.httpService = httpService;
+    this.getHttpService = getHttpService;
     this.file = file;
     this.sidedrawerId = sidedrawerId;
     this.recordId = recordId;
@@ -205,7 +207,9 @@ class UploadProcess {
       | ((progressEvent: SdkProgressEvent) => void)
       | undefined;
 
-    if (isBrowserEnvironment()) {
+    // Byte progress needs XHR; decided at runtime because a service worker
+    // runs the browser build without XHR. Without it, progress is per block.
+    if (typeof XMLHttpRequest !== "undefined") {
       onUploadProgress = (progressEvent: SdkProgressEvent) => {
         uploadedBytesByBlockOrder[uploadProcessBlock.order] =
           progressEvent.loaded;
@@ -220,31 +224,29 @@ class UploadProcess {
       this.blockUploadUrl ??
       `/api/v2/blocks/sidedrawer/sidedrawer-id/${this.sidedrawerId}/records/record-id/${this.recordId}/upload`;
 
-    return this.httpService
-      .post<UploadResponse>(
-        blockUploadUrl,
-        formData,
-        {
-          params: {
-            order: uploadProcessBlock.order,
-          },
-          signal,
-          onUploadProgress,
-        }
-      )
-      .pipe(
-        switchMap(({ order, hash }) => {
-          uploadProcessBlock.order = order;
-          uploadProcessBlock.hash = hash;
+    // `defer` resolves the http service per attempt, so retries after a
+    // `Context.refresh()` use the new token.
+    return defer(() =>
+      this.getHttpService().post<UploadResponse>(blockUploadUrl, formData, {
+        params: {
+          order: uploadProcessBlock.order,
+        },
+        signal,
+        onUploadProgress,
+      })
+    ).pipe(
+      switchMap(({ order, hash }) => {
+        uploadProcessBlock.order = order;
+        uploadProcessBlock.hash = hash;
 
-          return of(uploadProcessBlock);
-        }),
-        tap((uploadProcessBlock) => {
-          uploadedBytesByBlockOrder[uploadProcessBlock.order] =
-            uploadProcessBlock.size;
-          this.emitUploadProgress();
-        })
-      );
+        return of(uploadProcessBlock);
+      }),
+      tap((uploadProcessBlock) => {
+        uploadedBytesByBlockOrder[uploadProcessBlock.order] =
+          uploadProcessBlock.size;
+        this.emitUploadProgress();
+      })
+    );
   }
 
   emitUploadProgress() {
@@ -464,7 +466,7 @@ export default class Files {
 
     const uploadProcess = new UploadProcess(
       {
-        httpService: this.context.http,
+        getHttpService: () => this.context.blocksHttp,
         sidedrawerId,
         recordId,
         file,
@@ -584,7 +586,8 @@ export default class Files {
 
     const uploadProcess = new UploadProcess(
       {
-        httpService: this.context.http,
+        // Smart-form blocks stay on the gateway host.
+        getHttpService: () => this.context.http,
         sidedrawerId,
         recordId,
         file,

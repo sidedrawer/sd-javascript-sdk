@@ -5,7 +5,7 @@ import "../../extensions/global/crypto.node";
 import SideDrawer, { FileUploadOptions, FileUploadParams } from "../..";
 import { HttpServiceError } from "../../core/HttpServiceError";
 import nock from "nock";
-import { Subject } from "rxjs";
+import { of, Subject } from "rxjs";
 
 function generateBlob(sizeInBytes = 1024, type = "application/octet-stream") {
   const buffer = Buffer.alloc(sizeInBytes);
@@ -26,9 +26,12 @@ class File extends Blob {
 globalThis.File = File;
 
 const BASE_URL = "https://localhost";
+const ORIGINAL_NODE_ENV = process.env.NODE_ENV;
 
 afterEach(() => {
   nock.cleanAll();
+  // Download "browser" tests flip the build flag; keep it from leaking.
+  process.env.NODE_ENV = ORIGINAL_NODE_ENV;
 });
 
 afterAll(() => {
@@ -1371,5 +1374,339 @@ describe("Files", () => {
         cleanup();
       }
     });
+  });
+});
+
+describe("Files.upload hosts and token refresh", () => {
+  const GATEWAY = "https://gateway.test";
+  const BLOCKS = "https://blocks.test";
+  const BLOCK_PATH =
+    "/api/v2/blocks/sidedrawer/sidedrawer-id/sd/records/record-id/rec/upload";
+  const FINALIZE_PATH =
+    "/api/v2/record-files/sidedrawer/sidedrawer-id/sd/records/record-id/rec/record-files";
+  const CHUNK = 1024;
+
+  function blockReply(host: string) {
+    return function (urlString: string) {
+      const order = new URL(`${host}${urlString}`).searchParams.get("order");
+
+      return { hash: `hash-${order}`, order: Number(order) };
+    };
+  }
+
+  function uploadParams(
+    overrides: Partial<FileUploadOptions> = {}
+  ): FileUploadParams & Partial<FileUploadOptions> {
+    return {
+      sidedrawerId: "sd",
+      recordId: "rec",
+      file: generateBlob(CHUNK * 3),
+      fileName: "file",
+      uploadTitle: "file.bin",
+      fileType: "document",
+      maxChunkSizeBytes: CHUNK,
+      ...overrides,
+    };
+  }
+
+  it("sends blocks to blocksBaseUrl and finalize to baseUrl", async () => {
+    const sd = new SideDrawer({
+      accessToken: "t1",
+      baseUrl: GATEWAY,
+      blocksBaseUrl: BLOCKS,
+    });
+
+    const blocks = nock(BLOCKS)
+      .post(BLOCK_PATH)
+      .query(true)
+      .times(3)
+      .reply(200, blockReply(BLOCKS));
+
+    const finalize = nock(GATEWAY)
+      .post(FINALIZE_PATH)
+      .query(true)
+      .reply(200, { id: "file-1" });
+
+    const result: any = await sd.files.upload(uploadParams());
+
+    expect(result.id).toBe("file-1");
+    expect(blocks.isDone()).toBe(true);
+    expect(finalize.isDone()).toBe(true);
+  });
+
+  it("sends blocks and finalize to baseUrl when blocksBaseUrl is omitted", async () => {
+    const sd = new SideDrawer({ accessToken: "t1", baseUrl: GATEWAY });
+
+    const scope = nock(GATEWAY)
+      .post(BLOCK_PATH)
+      .query(true)
+      .times(3)
+      .reply(200, blockReply(GATEWAY))
+      .post(FINALIZE_PATH)
+      .query(true)
+      .reply(200, { id: "file-1" });
+
+    const result: any = await sd.files.upload(uploadParams());
+
+    expect(result.id).toBe("file-1");
+    expect(scope.isDone()).toBe(true);
+  });
+
+  it("uses a token refreshed mid-upload for the remaining blocks and finalize", async () => {
+    const sd = new SideDrawer({
+      accessToken: "t1",
+      baseUrl: GATEWAY,
+      blocksBaseUrl: BLOCKS,
+    });
+
+    const firstBlock = nock(BLOCKS)
+      .matchHeader("authorization", "Bearer t1")
+      .post(BLOCK_PATH)
+      .query({ order: 1 })
+      .reply(200, function (urlString) {
+        sd.context.refresh({ accessToken: "t2" });
+
+        return blockReply(BLOCKS)(urlString);
+      });
+
+    const remainingBlocks = nock(BLOCKS)
+      .matchHeader("authorization", "Bearer t2")
+      .post(BLOCK_PATH)
+      .query((query) => query.order === "2" || query.order === "3")
+      .times(2)
+      .reply(200, blockReply(BLOCKS));
+
+    const finalize = nock(GATEWAY)
+      .matchHeader("authorization", "Bearer t2")
+      .post(FINALIZE_PATH)
+      .query(true)
+      .reply(200, { id: "file-1" });
+
+    const result: any = await sd.files.upload(
+      uploadParams({ maxConcurrency: 1 })
+    );
+
+    expect(result.id).toBe("file-1");
+    expect(firstBlock.isDone()).toBe(true);
+    expect(remainingBlocks.isDone()).toBe(true);
+    expect(finalize.isDone()).toBe(true);
+    expect(sd.context.config.blocksBaseUrl).toBe(BLOCKS);
+  });
+
+  it("retries a block with the refreshed token after a 401", async () => {
+    const sd = new SideDrawer({
+      accessToken: "t1",
+      baseUrl: GATEWAY,
+      blocksBaseUrl: BLOCKS,
+    });
+
+    const rejected = nock(BLOCKS)
+      .matchHeader("authorization", "Bearer t1")
+      .post(BLOCK_PATH)
+      .query({ order: 1 })
+      .reply(401, () => {
+        sd.context.refresh({ accessToken: "t2" });
+
+        return { statusCode: 401 };
+      });
+
+    const accepted = nock(BLOCKS)
+      .matchHeader("authorization", "Bearer t2")
+      .post(BLOCK_PATH)
+      .query(true)
+      .times(3)
+      .reply(200, blockReply(BLOCKS));
+
+    const finalize = nock(GATEWAY)
+      .matchHeader("authorization", "Bearer t2")
+      .post(FINALIZE_PATH)
+      .query(true)
+      .reply(200, { id: "file-1" });
+
+    const result: any = await sd.files.upload(
+      uploadParams({ maxConcurrency: 1 })
+    );
+
+    expect(result.id).toBe("file-1");
+    expect(rejected.isDone()).toBe(true);
+    expect(accepted.isDone()).toBe(true);
+    expect(finalize.isDone()).toBe(true);
+  });
+
+  it("keeps smart-form blocks on baseUrl when blocksBaseUrl is set", async () => {
+    const sd = new SideDrawer({
+      accessToken: "t1",
+      baseUrl: GATEWAY,
+      blocksBaseUrl: BLOCKS,
+    });
+
+    const scope = nock(GATEWAY)
+      .post("/api/v1/blocks/smart-forms/sf/smart-forms-request/sfr/items/item/upload")
+      .query(true)
+      .times(3)
+      .reply(200, blockReply(GATEWAY))
+      .post("/api/v1/smart-forms/sf/smart-forms-request/sfr/items/item/record-files")
+      .query(true)
+      .reply(200, { _id: "sfr-file" });
+
+    const result: any = await sd.files.uploadToSmartFormRequest({
+      smartFormId: "sf",
+      smartFormRequestId: "sfr",
+      smartFormItemId: "item",
+      file: generateBlob(CHUNK * 3),
+      fileName: "file",
+      uploadTitle: "file.bin",
+      fileType: "document",
+      maxChunkSizeBytes: CHUNK,
+    });
+
+    expect(result._id).toBe("sfr-file");
+    expect(scope.isDone()).toBe(true);
+  });
+});
+
+describe("Files.upload progress and abort without XMLHttpRequest", () => {
+  const HOST = "https://worker.test";
+  const BLOCK_PATH =
+    "/api/v2/blocks/sidedrawer/sidedrawer-id/sd/records/record-id/rec/upload";
+  const FINALIZE_PATH =
+    "/api/v2/record-files/sidedrawer/sidedrawer-id/sd/records/record-id/rec/record-files";
+  const CHUNK = 1024;
+
+  function blockReply(urlString: string) {
+    const order = new URL(`${HOST}${urlString}`).searchParams.get("order");
+
+    return { hash: `hash-${order}`, order: Number(order) };
+  }
+
+  function uploadParams(
+    overrides: Partial<FileUploadOptions> = {}
+  ): FileUploadParams & Partial<FileUploadOptions> {
+    return {
+      sidedrawerId: "sd",
+      recordId: "rec",
+      file: generateBlob(CHUNK * 3),
+      fileName: "file",
+      uploadTitle: "file.bin",
+      fileType: "document",
+      maxChunkSizeBytes: CHUNK,
+      maxConcurrency: 1,
+      ...overrides,
+    };
+  }
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+    // @ts-ignore
+    delete globalThis.XMLHttpRequest;
+  });
+
+  it("reports per-block progress ending at 100 with the browser build flag and no XHR", async () => {
+    process.env.NODE_ENV = "browser";
+    expect(typeof XMLHttpRequest).toBe("undefined");
+
+    const sd = new SideDrawer({ accessToken: "t1", baseUrl: HOST });
+    const progress: number[] = [];
+    const progressSubscriber$ = new Subject<number>();
+    progressSubscriber$.subscribe((value) => progress.push(value));
+
+    const postSpy = jest.spyOn(sd.context.blocksHttp, "post");
+
+    nock(HOST)
+      .post(BLOCK_PATH)
+      .query(true)
+      .times(3)
+      .reply(200, blockReply)
+      .post(FINALIZE_PATH)
+      .query(true)
+      .reply(200, { id: "file-1" });
+
+    const result: any = await sd.files.upload(
+      uploadParams({ progressSubscriber$ })
+    );
+
+    expect(result.id).toBe("file-1");
+    expect(progress).toEqual([0, 33, 67, 100]);
+    expect(postSpy).toHaveBeenCalledTimes(3);
+    for (const call of postSpy.mock.calls) {
+      expect(call[2]?.onUploadProgress).toBeUndefined();
+    }
+  });
+
+  it("passes a byte-progress callback when XMLHttpRequest exists", async () => {
+    // @ts-ignore
+    globalThis.XMLHttpRequest = class {};
+
+    const sd = new SideDrawer({ accessToken: "t1", baseUrl: HOST });
+    const progress: number[] = [];
+    const progressSubscriber$ = new Subject<number>();
+    progressSubscriber$.subscribe((value) => progress.push(value));
+
+    jest
+      .spyOn(sd.context.blocksHttp, "post")
+      .mockImplementation((_url: string, _data: any, config: any) => {
+        config.onUploadProgress({ loaded: CHUNK / 2, total: CHUNK });
+
+        return of({ hash: "h", order: config.params.order }) as any;
+      });
+
+    nock(HOST)
+      .post(FINALIZE_PATH)
+      .query(true)
+      .reply(200, { id: "file-1" });
+
+    const result: any = await sd.files.upload(
+      uploadParams({ progressSubscriber$ })
+    );
+
+    expect(result.id).toBe("file-1");
+    // half of block 1 (17%) is reported before the block completes (33%)
+    expect(progress).toEqual([0, 17, 33, 50, 67, 83, 100]);
+  });
+
+  it("aborting the signal after block 1 cancels the pending blocks", (done) => {
+    const sd = new SideDrawer({ accessToken: "t1", baseUrl: HOST });
+    const controller = new AbortController();
+    const progressSubscriber$ = new Subject<number>();
+
+    progressSubscriber$.subscribe((value) => {
+      if (value > 0) {
+        controller.abort();
+      }
+    });
+
+    const firstBlock = nock(HOST)
+      .post(BLOCK_PATH)
+      .query({ order: 1 })
+      .reply(200, blockReply);
+
+    const pendingBlocks = nock(HOST)
+      .post(BLOCK_PATH)
+      .query(true)
+      .times(2)
+      .reply(200, blockReply);
+
+    const finalize = nock(HOST)
+      .post(FINALIZE_PATH)
+      .query(true)
+      .reply(200, { id: "file-1" });
+
+    sd.files
+      .upload(uploadParams({ progressSubscriber$, signal: controller.signal }))
+      .subscribe({
+        next: () => done(new Error("upload should not complete")),
+        error: (err: HttpServiceError) => {
+          try {
+            expect(err.code).toBe("ERR_CANCELED");
+            expect(firstBlock.isDone()).toBe(true);
+            expect(pendingBlocks.isDone()).toBe(false);
+            expect(pendingBlocks.pendingMocks().length).toBeGreaterThan(0);
+            expect(finalize.isDone()).toBe(false);
+            done();
+          } catch (e) {
+            done(e);
+          }
+        },
+      });
   });
 });

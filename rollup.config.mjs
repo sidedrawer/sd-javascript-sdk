@@ -63,4 +63,31 @@ export default [
       terser(),
     ],
   },
+  {
+    // ESM for bundlers (Vite/WXT, incl. MV3 service workers): no `process`
+    // left in the output. rxjs is bundled (like the UMD build) because the SDK patches
+    // `Observable.prototype.then`; an external rxjs would patch the consumer's copy.
+    input: "./src/index.browser.ts",
+    output: [
+      {
+        file: pkg.module,
+        format: "es",
+        banner,
+      },
+    ],
+    plugins: [
+      typescript({
+        tsconfig: "./tsconfig.build.json",
+        sourceMap: false,
+      }),
+      nodeResolve({
+        browser: true,
+      }),
+      commonjs({ extensions: [".ts"] }),
+      replace({
+        "process.env.NODE_ENV": `"browser"`,
+        preventAssignment: false,
+      }),
+    ],
+  },
 ];

@@ -7,15 +7,32 @@
   "description": "SideDrawer SDK",
   "main": "./dist/index.js",
   "browser": "./dist/index.browser.js",
+  "module": "./dist/index.esm.js",
   "files": [
     "dist"
   ],
   "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "node": "./dist/index.js",
+      "import": "./dist/index.esm.js",
+      "browser": "./dist/index.browser.js",
+      "default": "./dist/index.js"
+    },
+    "./package.json": "./package.json",
+    "./dist/*.js": "./dist/*.js",
+    "./dist/*": {
+      "types": "./dist/*.d.ts",
+      "default": "./dist/*.js"
+    }
+  },
   "sourceMap": false,
   "scripts": {
     "prebuild": "npx rimraf --glob ./dist/*",
     "build": "npx rollup --config",
     "test": "npx jest --runInBand --detectOpenHandles --coverage",
+    "test:worker": "node --experimental-vm-modules --test \"test/worker/*.test.mjs\"",
     "build-docs": "npx typedoc --options typedoc.json",
     "size": "npx size-limit"
   },
@@ -48,6 +65,10 @@
   "size-limit": [
     {
       "path": "dist/index.browser.js",
+      "limit": "100 kB"
+    },
+    {
+      "path": "dist/index.esm.js",
       "limit": "100 kB"
     }
   ],
